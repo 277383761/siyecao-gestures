@@ -8,6 +8,10 @@ dist/
 .DS_Store
 ._*
 
+# 本地凭证（不要提交）
+.token
+.env
+
 # Xcode
 *.xcodeproj/xcuserdata/
 DerivedData/
