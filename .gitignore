@@ -1,0 +1,13 @@
+# 构建产物
+build/
+build/*.app
+*.app/
+dist/
+
+# 系统文件
+.DS_Store
+._*
+
+# Xcode
+*.xcodeproj/xcuserdata/
+DerivedData/

@@ -1,0 +1,36 @@
+{
+  "invertY": false,
+  "logDetections": true,
+  "gestures": [
+    {
+      "name": "四指下滑 → 关闭窗口 (⌘W)",
+      "enabled": true,
+      "type": "swipe",
+      "fingers": 4,
+      "direction": "down",
+      "minDistance": 0.07,
+      "maxCross": 0.3,
+      "maxCrossRatio": 0.75,
+      "maxDuration": 1.2,
+      "action": { "kind": "key", "key": "w", "modifiers": ["cmd"] }
+    },
+    {
+      "name": "四指轻点 → 鼠标中键",
+      "enabled": true,
+      "type": "tap",
+      "fingers": 4,
+      "maxDuration": 0.35,
+      "maxMovement": 0.035,
+      "action": { "kind": "mouse", "button": "middle" }
+    },
+    {
+      "name": "五指上滑 → 打开访达（示例，默认关闭）",
+      "enabled": false,
+      "type": "swipe",
+      "fingers": 5,
+      "direction": "up",
+      "minDistance": 0.07,
+      "action": { "kind": "shell", "command": "open -a Finder" }
+    }
+  ]
+}
