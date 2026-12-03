@@ -98,6 +98,9 @@ static void TGRunLaunchctl(NSArray<NSString *> *args) {
 static TGGestureRecognizer *gRecognizer = nil;
 static BOOL gEnabled = YES;
 
+// 最近一次收到触摸帧的时间：用于判断监听是否已失效（蓝牙触控板休眠重连后旧句柄会静默失效）
+static double gLastFrameTs = 0;
+
 static NSString *TGSelfBundleID(void) {
     return [[NSBundle mainBundle] bundleIdentifier] ?: @"com.local.trackpadgestures";
 }
@@ -117,6 +120,7 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
                                    double timestamp, int frame) {
     TGGestureRecognizer *recognizer = gRecognizer;   // 局部强引用，避免重载规则时被释放
     if (!gEnabled || !recognizer) return;
+    gLastFrameTs = CFAbsoluteTimeGetCurrent();
     @autoreleasepool {
         [recognizer processTouches:touches count:numTouches timestamp:timestamp];
     }
@@ -184,6 +188,10 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
     [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
                                                          selector:@selector(didWake:)
                                                              name:NSWorkspaceDidWakeNotification object:nil];
+    // 显示器休眠/唤醒（Mac 不休眠、只关屏时也常见）：蓝牙触控板会断连重连
+    [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
+                                                         selector:@selector(screensDidWake:)
+                                                             name:NSWorkspaceScreensDidWakeNotification object:nil];
     [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
                                                          selector:@selector(appDidActivate:)
                                                              name:NSWorkspaceDidActivateApplicationNotification
@@ -454,6 +462,10 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
     reload.target = self;
     [menu addItem:reload];
 
+    NSMenuItem *reconnect = [[NSMenuItem alloc] initWithTitle:@"重新连接触摸板" action:@selector(reconnectMultitouch:) keyEquivalent:@""];
+    reconnect.target = self;
+    [menu addItem:reconnect];
+
     NSMenuItem *editGestures = [[NSMenuItem alloc] initWithTitle:@"修改手势" action:@selector(showGesturePanel:) keyEquivalent:@""];
     editGestures.target = self;
     [menu addItem:editGestures];
@@ -547,6 +559,7 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
     }
     self.device = dev;
     self.mtsRunning = YES;
+    gLastFrameTs = CFAbsoluteTimeGetCurrent();
     TGLog(@"触摸板监听已启动 (device=%p)", dev);
     [self updateStatus:@"✅ 手势已启用"];
     return YES;
@@ -563,6 +576,7 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 
 - (void)retryTick:(NSTimer *)t {
     [self ensureInputMonitoringTap];
+    [self restartMultitouchIfStalled];
     [self startMultitouch];
     if (gRecognizer) gRecognizer.appContext = [self currentAppContext];
     if (!TGAccessibilityGranted()) {
@@ -570,11 +584,52 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
     }
 }
 
+// 健康检查：设备还在监听、但长时间收不到需要触摸帧，而系统仍在被使用 → 重启监听。
+// 典型场景：蓝牙妙控板休眠/重连或显示器休眠唤醒后，旧设备句柄静默失效。
+- (void)restartMultitouchIfStalled {
+    if (!self.mtsRunning) return;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (gLastFrameTs <= 0) { gLastFrameTs = now; return; }
+    double silence = now - gLastFrameTs;
+    if (silence < 300) return;
+    double idle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,
+                                                        kCGAnyInputEventType);
+    if (idle >= 20) return;   // 人不在用电脑，静默属正常
+    TGLog(@"触摸板 %.0f 秒没有触摸帧且系统活跃，判定监听失效，重新连接", silence);
+    [self restartMultitouch:@"长时间无触摸数据"];
+}
+
+- (void)restartMultitouch:(NSString *)reason {
+    TGLog(@"重启触摸板监听：%@", reason);
+    [self stopMultitouch];
+    gLastFrameTs = CFAbsoluteTimeGetCurrent();
+    if ([self startMultitouch]) {
+        TGLog(@"触摸板监听已恢复");
+    } else {
+        TGLog(@"触摸板暂时不可用，将自动重试");
+    }
+    if (gRecognizer) {
+        [gRecognizer reset];
+        gRecognizer.appContext = [self currentAppContext];
+    }
+}
+
+- (void)reconnectMultitouch:(id)sender {
+    [self restartMultitouch:@"手动重新连接"];
+}
+
+// 显示器休眠会让蓝牙触控板断开，唤醒后设备句柄已变，必须重新注册
+- (void)screensDidWake:(NSNotification *)n {
+    TGLog(@"屏幕唤醒，稍后重新注册触摸板监听");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self restartMultitouch:@"屏幕唤醒"];
+    });
+}
+
 - (void)didWake:(NSNotification *)n {
     TGLog(@"系统唤醒，重启触摸板监听");
-    [self stopMultitouch];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self startMultitouch];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self restartMultitouch:@"系统唤醒"];
     });
 }
 
@@ -599,6 +654,7 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 - (void)toggleEnabled:(NSMenuItem *)item {
     gEnabled = !gEnabled;
     item.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    gLastFrameTs = CFAbsoluteTimeGetCurrent();
     [gRecognizer reset];
     [self updateStatus:(gEnabled ? @"✅ 手势已启用" : @"⏸ 手势已暂停")];
     TGLog(@"手势%@", gEnabled ? @"启用" : @"暂停");
