@@ -24,13 +24,70 @@
       "action": { "kind": "mouse", "button": "middle" }
     },
     {
-      "name": "五指上滑 → 打开访达（示例，默认关闭）",
+      "name": "四指双击 → 显示桌面",
       "enabled": false,
-      "type": "swipe",
-      "fingers": 5,
-      "direction": "up",
+      "type": "tap",
+      "fingers": 4,
+      "taps": 2,
+      "tapWindow": 0.3,
+      "maxDuration": 0.35,
+      "maxMovement": 0.035,
+      "action": { "kind": "key", "key": "f11", "modifiers": [] }
+    },
+    {
+      "name": "四指长按 → 任务控制",
+      "enabled": false,
+      "type": "hold",
+      "fingers": 4,
+      "holdDuration": 0.55,
+      "maxMovement": 0.04,
+      "action": { "kind": "key", "key": "up", "modifiers": ["ctrl"] }
+    },
+    {
+      "name": "浏览器四指轻点 → 新建标签页",
+      "enabled": false,
+      "type": "tap",
+      "fingers": 4,
+      "maxDuration": 0.35,
+      "maxMovement": 0.035,
+      "scope": "include",
+      "apps": ["com.apple.Safari", "com.google.Chrome"],
+      "action": { "kind": "key", "key": "t", "modifiers": ["cmd"] }
+    },
+    {
+      "name": "访达四指轻点 → 打开所选",
+      "enabled": false,
+      "type": "tap",
+      "fingers": 4,
+      "maxDuration": 0.35,
+      "maxMovement": 0.035,
+      "scope": "include",
+      "apps": ["com.apple.finder"],
+      "action": { "kind": "key", "key": "o", "modifiers": ["cmd"] }
+    },
+    {
+      "name": "右边起手左滑 → 后退",
+      "enabled": false,
+      "type": "edgeSwipe",
+      "fingers": 4,
+      "edge": "right",
+      "edgeSize": 0.1,
+      "direction": "left",
       "minDistance": 0.07,
-      "action": { "kind": "shell", "command": "open -a Finder" }
+      "maxCross": 0.3,
+      "maxDuration": 1.2,
+      "action": { "kind": "key", "key": "[", "modifiers": ["cmd"] }
+    },
+    {
+      "name": "⌥ + 四指长按 → 退出应用",
+      "enabled": false,
+      "type": "hold",
+      "fingers": 4,
+      "holdDuration": 0.55,
+      "maxMovement": 0.04,
+      "modifiers": ["alt"],
+      "modifiersExact": true,
+      "action": { "kind": "key", "key": "q", "modifiers": ["cmd"] }
     }
   ]
 }

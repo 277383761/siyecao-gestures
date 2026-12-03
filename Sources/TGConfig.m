@@ -29,15 +29,72 @@ static NSDictionary *TGDefaultConfig(void) {
                 @"maxMovement": @0.035,
                 @"action": @{ @"kind": @"mouse", @"button": @"middle" }
             },
-            // 扩展示例（默认关闭）：五指上滑 → 运行 shell 命令
+            // 以下为新增能力的示例，默认关闭；可在面板「预设」里一键添加
             @{
-                @"name": @"五指上滑 → 打开访达（示例）",
+                @"name": @"四指双击 → 显示桌面",
                 @"enabled": @NO,
-                @"type": @"swipe",
-                @"fingers": @5,
-                @"direction": @"up",
+                @"type": @"tap",
+                @"fingers": @4,
+                @"taps": @2,
+                @"tapWindow": @0.30,
+                @"maxDuration": @0.35,
+                @"maxMovement": @0.035,
+                @"action": @{ @"kind": @"key", @"key": @"f11", @"modifiers": @[] }
+            },
+            @{
+                @"name": @"四指长按 → 任务控制",
+                @"enabled": @NO,
+                @"type": @"hold",
+                @"fingers": @4,
+                @"holdDuration": @0.55,
+                @"maxMovement": @0.04,
+                @"action": @{ @"kind": @"key", @"key": @"up", @"modifiers": @[@"ctrl"] }
+            },
+            @{
+                @"name": @"浏览器四指轻点 → 新建标签页",
+                @"enabled": @NO,
+                @"type": @"tap",
+                @"fingers": @4,
+                @"maxDuration": @0.35,
+                @"maxMovement": @0.035,
+                @"scope": @"include",
+                @"apps": @[@"com.apple.Safari", @"com.google.Chrome"],
+                @"action": @{ @"kind": @"key", @"key": @"t", @"modifiers": @[@"cmd"] }
+            },
+            @{
+                @"name": @"访达四指轻点 → 打开所选",
+                @"enabled": @NO,
+                @"type": @"tap",
+                @"fingers": @4,
+                @"maxDuration": @0.35,
+                @"maxMovement": @0.035,
+                @"scope": @"include",
+                @"apps": @[@"com.apple.finder"],
+                @"action": @{ @"kind": @"key", @"key": @"o", @"modifiers": @[@"cmd"] }
+            },
+            @{
+                @"name": @"右边起手左滑 → 后退",
+                @"enabled": @NO,
+                @"type": @"edgeSwipe",
+                @"fingers": @4,
+                @"edge": @"right",
+                @"edgeSize": @0.10,
+                @"direction": @"left",
                 @"minDistance": @0.07,
-                @"action": @{ @"kind": @"shell", @"command": @"open -a Finder" }
+                @"maxCross": @0.30,
+                @"maxDuration": @1.2,
+                @"action": @{ @"kind": @"key", @"key": @"[", @"modifiers": @[@"cmd"] }
+            },
+            @{
+                @"name": @"⌥ + 四指长按 → 退出应用",
+                @"enabled": @NO,
+                @"type": @"hold",
+                @"fingers": @4,
+                @"holdDuration": @0.55,
+                @"maxMovement": @0.04,
+                @"modifiers": @[@"alt"],
+                @"modifiersExact": @YES,
+                @"action": @{ @"kind": @"key", @"key": @"q", @"modifiers": @[@"cmd"] }
             }
         ]
     };

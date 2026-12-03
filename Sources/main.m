@@ -3,11 +3,17 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <unistd.h>
+#import <fcntl.h>
+#import <sys/file.h>
+#import <errno.h>
+#import <string.h>
 #import "MultitouchSupport.h"
 #import "TGConfig.h"
 #import "TGGestureRecognizer.h"
 #import "TGActions.h"
 #import "TGPanelController.h"
+#import "TGAppContext.h"
+#import "TGRuleEditorController.h"
 
 #pragma mark - 日志
 
@@ -33,6 +39,41 @@ static void TGLog(NSString *fmt, ...) {
     NSLog(@"%@", msg);
 }
 
+#pragma mark - 单实例
+
+static NSString *const TGShowPanelNotification = @"com.local.trackpadgestures.showPanel";
+static int gSingleInstanceFD = -1;
+
+static BOOL TGAcquireSingleInstanceLock(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+                     @"Library/Application Support/TrackpadGestures"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *path = [dir stringByAppendingPathComponent:@"app.lock"];
+    int fd = open(path.fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        TGLog(@"单实例锁文件无法打开: %s", strerror(errno));
+        return YES;   // 锁不可用时不要阻止启动
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        BOOL held = (errno == EWOULDBLOCK || errno == EAGAIN);
+        close(fd);
+        if (held) return NO;
+        TGLog(@"单实例锁获取失败: %s", strerror(errno));
+        return YES;
+    }
+    gSingleInstanceFD = fd;   // 持有到进程退出，系统自动释放
+    return YES;
+}
+
+static void TGNotifyExistingInstance(void) {
+    [[NSDistributedNotificationCenter defaultCenter]
+        postNotificationName:TGShowPanelNotification
+                      object:nil
+                    userInfo:nil
+          deliverImmediately:YES];
+}
+
 #pragma mark - 开机自启动（LaunchAgent）
 
 static NSString *TGLoginItemLabel(void) { return @"com.local.trackpadgestures"; }
@@ -56,11 +97,27 @@ static void TGRunLaunchctl(NSArray<NSString *> *args) {
 static TGGestureRecognizer *gRecognizer = nil;
 static BOOL gEnabled = YES;
 
+static NSString *TGSelfBundleID(void) {
+    return [[NSBundle mainBundle] bundleIdentifier] ?: @"com.local.trackpadgestures";
+}
+
+static BOOL TGSnapshotView(NSView *view, NSString *path) {
+    if (!view) return NO;
+    [view layoutSubtreeIfNeeded];
+    [view displayIfNeeded];
+    NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    if (!rep) return NO;
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    return [png writeToFile:path atomically:YES];
+}
+
 static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int numTouches,
                                    double timestamp, int frame) {
-    if (!gEnabled || !gRecognizer) return;
+    TGGestureRecognizer *recognizer = gRecognizer;   // 局部强引用，避免重载规则时被释放
+    if (!gEnabled || !recognizer) return;
     @autoreleasepool {
-        [gRecognizer processTouches:touches count:numTouches timestamp:timestamp];
+        [recognizer processTouches:touches count:numTouches timestamp:timestamp];
     }
 }
 
@@ -79,14 +136,28 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) NSMenuItem *dockItem;
 @property (nonatomic, strong) NSWindowController *panelWindowController;
+@property (nonatomic, strong) TGAppContext *lastExternalApp;
+@property (nonatomic, strong) NSTimer *tickTimer;
+@end
+
+@interface TGAppDelegate ()
+- (BOOL)renderUIIfRequested;
+- (nullable TGAppContext *)contextForRunningApplication:(nullable NSRunningApplication *)app;
+- (nullable TGAppContext *)currentAppContext;
+- (void)appDidActivate:(NSNotification *)note;
+- (void)tick:(NSTimer *)timer;
+- (void)showPanelFromAnotherInstance:(NSNotification *)note;
 @end
 
 @implementation TGAppDelegate
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    if ([self renderUIIfRequested]) return;
+
     self.config = [TGConfig loadOrCreateDefault];
     TGLog(@"配置文件: %@ (共 %lu 条规则, invertY=%d)",
           self.config.path, (unsigned long)self.config.rules.count, self.config.invertY);
+    self.lastExternalApp = [self contextForRunningApplication:[NSWorkspace sharedWorkspace].frontmostApplication];
     [self buildRecognizer];
     [self setupStatusItem];
     [self applyDockPolicy];
@@ -109,30 +180,149 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
     [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
                                                          selector:@selector(didWake:)
                                                              name:NSWorkspaceDidWakeNotification object:nil];
+    [[NSWorkspace sharedWorkspace].notificationCenter addObserver:self
+                                                         selector:@selector(appDidActivate:)
+                                                             name:NSWorkspaceDidActivateApplicationNotification
+                                                           object:nil];
+    [[NSDistributedNotificationCenter defaultCenter] addObserver:self
+                                                        selector:@selector(showPanelFromAnotherInstance:)
+                                                            name:TGShowPanelNotification
+                                                          object:nil];
 
     [self ensureInputMonitoringTap];
     [self startMultitouch];
 
     self.retryTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self
                                                      selector:@selector(retryTick:) userInfo:nil repeats:YES];
+    // 每 50ms 结算一次「待定单击」，保证没有新触摸帧时双击判定也能按时结束
+    self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.05 target:self
+                                                     selector:@selector(tick:) userInfo:nil repeats:YES];
+}
+
+#pragma mark - 前台应用
+
+- (nullable TGAppContext *)contextForRunningApplication:(nullable NSRunningApplication *)app {
+    if (!app) return nil;
+    if (app.bundleIdentifier.length == 0 && app.localizedName.length == 0) return nil;
+    TGAppContext *ctx = [TGAppContext contextWithBundleID:app.bundleIdentifier
+                                                     name:app.localizedName];
+    ctx.executable = app.executableURL.lastPathComponent;
+    ctx.path = app.bundleURL.path;
+    return ctx;
+}
+
+// 手势作用于「最后一个非本程序的前台应用」——打开面板/编辑器时不会把目标变成自己
+- (nullable TGAppContext *)currentAppContext {
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    if (front && ![front.bundleIdentifier isEqualToString:TGSelfBundleID()]) {
+        TGAppContext *ctx = [self contextForRunningApplication:front];
+        if (ctx) self.lastExternalApp = ctx;
+    }
+    return self.lastExternalApp;
+}
+
+- (void)appDidActivate:(NSNotification *)note {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if (!app) return;
+    if ([app.bundleIdentifier isEqualToString:TGSelfBundleID()]) return;
+    TGAppContext *ctx = [self contextForRunningApplication:app];
+    if (!ctx) return;
+    self.lastExternalApp = ctx;
+    if (gRecognizer) gRecognizer.appContext = ctx;
+    TGLog(@"前台应用: %@ (%@)", ctx.displayName, ctx.bundleID ?: @"?");
+}
+
+- (void)tick:(NSTimer *)timer {
+    if (gRecognizer) [gRecognizer tick:[NSProcessInfo processInfo].systemUptime];
+}
+
+#pragma mark - UI 渲染调试（TG_RENDER_UI=/tmp/xxx）
+
+- (BOOL)renderUIIfRequested {
+    NSString *prefix = [NSProcessInfo processInfo].environment[@"TG_RENDER_UI"];
+    if (prefix.length == 0) return NO;
+
+    self.config = [TGConfig loadOrCreateDefault];
+    TGAppContext *safari = [TGAppContext contextWithBundleID:@"com.apple.Safari" name:@"Safari"];
+
+    TGPanelController *panel = [[TGPanelController alloc] init];
+    panel.config = self.config;
+    panel.currentAppProvider = ^{ return safari; };
+    NSWindow *panelWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 360, 520)
+                                                       styleMask:NSWindowStyleMaskTitled
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+    panelWindow.title = @"四叶草手势";
+    panelWindow.contentViewController = panel;
+    [panelWindow setContentSize:NSMakeSize(360, 520)];
+    [panelWindow orderFront:nil];
+
+    TGRule *rule = self.config.rules.firstObject;
+    if (!rule) {
+        rule = [TGRule ruleFromDictionary:@{
+            @"name": @"Safari · 四指轻点 → 新建标签页", @"type": @"tap", @"fingers": @4,
+            @"scope": @"include", @"apps": @[@"com.apple.Safari"],
+            @"modifiers": @[@"alt"],
+            @"action": @{ @"kind": @"key", @"key": @"t", @"modifiers": @[@"cmd"] }
+        }];
+    }
+    TGRuleEditorController *editor = [[TGRuleEditorController alloc] initWithRule:rule];
+    editor.currentApp = safari;
+    [editor showWindow:nil];
+
+    TGRule *edgeRule = [TGRule ruleFromDictionary:@{
+        @"name": @"浏览器 · 右边起手左滑 → 后退", @"type": @"edgeSwipe", @"fingers": @4,
+        @"edge": @"right", @"edgeSize": @0.10, @"direction": @"left",
+        @"scope": @"include", @"apps": @[@"com.apple.Safari", @"com.google.Chrome"],
+        @"modifiers": @[@"alt"],
+        @"action": @{ @"kind": @"key", @"key": @"[", @"modifiers": @[@"cmd"] }
+    }];
+    TGRuleEditorController *edgeEditor = [[TGRuleEditorController alloc] initWithRule:edgeRule];
+    edgeEditor.currentApp = safari;
+    [edgeEditor showWindow:nil];
+
+    TGRuleEditorController *newEditor = [[TGRuleEditorController alloc] initWithRule:nil];
+    newEditor.currentApp = safari;
+    [newEditor showWindow:nil];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        BOOL a = TGSnapshotView(panel.view, [prefix stringByAppendingString:@"-panel.png"]);
+        BOOL b = TGSnapshotView(editor.window.contentView, [prefix stringByAppendingString:@"-editor.png"]);
+        BOOL c = TGSnapshotView(edgeEditor.window.contentView, [prefix stringByAppendingString:@"-editor-edge.png"]);
+        BOOL d = TGSnapshotView(newEditor.window.contentView, [prefix stringByAppendingString:@"-editor-new.png"]);
+        TGLog(@"UI 渲染: panel=%d editor=%d edge=%d new=%d", a, b, c, d);
+        (void)panelWindow;
+        [NSApp terminate:nil];
+    });
+    return YES;
 }
 
 - (void)buildRecognizer {
     __weak typeof(self) weakSelf = self;
-    gRecognizer = [[TGGestureRecognizer alloc] initWithRules:self.config.rules invertY:self.config.invertY];
+    if (!gRecognizer) {
+        gRecognizer = [[TGGestureRecognizer alloc] initWithRules:self.config.rules invertY:self.config.invertY];
+    } else {
+        // 复用同一个识别器：规则热更新时不会与触摸回调线程发生对象释放竞争
+        gRecognizer.rules = self.config.rules;
+        gRecognizer.invertY = self.config.invertY;
+        [gRecognizer reset];
+    }
     gRecognizer.logDetections = self.config.logDetections;
+    gRecognizer.appContext = [self currentAppContext];
     gRecognizer.onLog = ^(NSString *line) { TGLog(@"[识别] %@", line); };
     gRecognizer.onTrigger = ^(TGRule *rule, NSString *detail) {
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL dryRun = getenv("TG_DRY_RUN") != NULL;
             if (!dryRun) TGPerformAction(rule);
-            TGLog(@"[%@触发] %@ (%@) → %@", dryRun ? @"DRY " : @"", rule.name, detail, rule.description);
+            TGLog(@"[%@触发] %@ (%@) → %@", dryRun ? @"DRY " : @"", rule.name, detail, rule.actionSummary);
             [weakSelf flashStatus];
         });
     };
-    gRecognizer.onRecorded = ^(int fingers, NSString *type, NSString *direction, double dur, double mv) {
+    gRecognizer.onRecorded = ^(int fingers, NSString *type, NSString *direction, NSString *edge,
+                               double dur, double mv) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf.panel didRecordFingers:fingers type:type direction:direction];
+            [weakSelf.panel didRecordFingers:fingers type:type direction:direction edge:edge];
         });
     };
 }
@@ -151,6 +341,7 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
         self.popover.behavior = NSPopoverBehaviorTransient;
     }
     self.panel.config = self.config;
+    self.panel.preferredContentSize = NSMakeSize(360, 520);
     [self.panel reloadRules];
     [self.popover showRelativeToRect:self.statusItem.button.bounds
                               ofView:self.statusItem.button
@@ -169,18 +360,26 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
         TGLog(recording ? @"进入手势录制模式" : @"退出手势录制模式");
     };
     panel.onConfigFileRequested = ^{
-        [[NSWorkspace sharedWorkspace] openFile:weakSelf.config.path];
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:weakSelf.config.path]];
+    };
+    panel.currentAppProvider = ^TGAppContext *(void) {
+        return [weakSelf currentAppContext];
     };
     return panel;
 }
 
 // 菜单栏图标不可见时（被挤掉/被刘海遮住），用独立窗口展示面板
 - (void)showPanelWindow {
+    if (self.panelWindowController && self.panelWindowController.window.isVisible) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [self.panelWindowController.window makeKeyAndOrderFront:nil];
+        return;
+    }
     TGPanelController *panel = [self makePanel];
     panel.config = self.config;
-    panel.preferredContentSize = NSMakeSize(340, 420);
+    panel.preferredContentSize = NSMakeSize(360, 520);
 
-    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 340, 420)
+    NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 360, 520)
                                              styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                backing:NSBackingStoreBuffered
                                                  defer:NO];
@@ -212,6 +411,12 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setBool:![self dockIconEnabled] forKey:@"showInDock"];
     [self applyDockPolicy];
+}
+
+- (void)showPanelFromAnotherInstance:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self showPanelWindow];
+    });
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -331,6 +536,7 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 - (void)retryTick:(NSTimer *)t {
     [self ensureInputMonitoringTap];
     [self startMultitouch];
+    if (gRecognizer) gRecognizer.appContext = [self currentAppContext];
     if (!TGAccessibilityGranted()) {
         [self updateStatus:@"⚠️ 需在 系统设置→隐私与安全性→辅助功能 中授权"];
     }
@@ -382,7 +588,7 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 }
 
 - (void)openConfigFolder:(id)sender {
-    [[NSWorkspace sharedWorkspace] openFile:[self.config.path stringByDeletingLastPathComponent]];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[self.config.path stringByDeletingLastPathComponent]]];
 }
 
 - (BOOL)loginItemEnabled {
@@ -429,7 +635,7 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 }
 
 - (void)openLog:(id)sender {
-    [[NSWorkspace sharedWorkspace] openFile:LogPath()];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:LogPath()]];
 }
 
 - (void)quit:(id)sender {
@@ -437,6 +643,8 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 }
 
 - (void)applicationWillTerminate:(NSNotification *)note {
+    [self.tickTimer invalidate];
+    self.tickTimer = nil;
     [self stopMultitouch];
 }
 
@@ -444,6 +652,13 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        // 只允许一个实例监听触摸板；重复启动时通知已有实例打开面板并退出
+        if (getenv("TG_RENDER_UI") == NULL && !TGAcquireSingleInstanceLock()) {
+            TGLog(@"检测到已有实例在运行，通知其打开面板后退出");
+            TGNotifyExistingInstance();
+            usleep(150000);
+            return 0;
+        }
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         TGAppDelegate *delegate = [TGAppDelegate new];

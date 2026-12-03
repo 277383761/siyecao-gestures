@@ -23,8 +23,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>TrackpadGestures</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.1.1</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSUIElement</key><true/>
+  <key>LSMultipleInstancesProhibited</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -36,13 +38,15 @@ if [ -f assets/AppIcon.icns ]; then
 fi
 
 echo "== 编译主程序 =="
-clang -fobjc-arc -O2 -Wall -Wno-unused-parameter \
+clang -fobjc-arc -O2 -Wall -Wno-unused-parameter -mmacosx-version-min=13.0 \
   -o "$APP/Contents/MacOS/${APP_NAME}" \
   "$BIN_SRC"/main.m "$BIN_SRC"/TGGestureRecognizer.m "$BIN_SRC"/TGRule.m \
-  "$BIN_SRC"/TGConfig.m "$BIN_SRC"/TGActions.m "$BIN_SRC"/TGPanelController.m \
+  "$BIN_SRC"/TGAppContext.m "$BIN_SRC"/TGConfig.m "$BIN_SRC"/TGActions.m \
+  "$BIN_SRC"/TGPanelController.m "$BIN_SRC"/TGRuleEditorController.m \
+  "$BIN_SRC"/TGKeyRecorderView.m "$BIN_SRC"/TGPresets.m \
   -F/System/Library/PrivateFrameworks \
   -framework Cocoa -framework ApplicationServices -framework CoreFoundation \
-  -framework MultitouchSupport
+  -framework UniformTypeIdentifiers -framework MultitouchSupport
 
 SIGN_ID="TrackpadGestures Local"
 if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
@@ -58,9 +62,10 @@ fi
 xattr -cr "$APP" 2>/dev/null || true
 
 echo "== 编译单元测试 =="
-clang -fobjc-arc -O1 -o build/recognizer_test \
+clang -fobjc-arc -O1 -mmacosx-version-min=13.0 -o build/recognizer_test \
   -ISources \
   Tests/recognizer_test.m "$BIN_SRC"/TGGestureRecognizer.m "$BIN_SRC"/TGRule.m \
+  "$BIN_SRC"/TGAppContext.m \
   -framework Foundation -framework ApplicationServices
 
 echo "== 运行单元测试 =="
@@ -69,15 +74,26 @@ echo "== 运行单元测试 =="
 echo
 echo "✅ 构建完成: $PWD/$APP"
 
-# 安装到 ~/Applications（固定路径，权限授权才能长期有效）
-INSTALL_DIR="$HOME/Applications"
+if [ -n "$TG_SKIP_INSTALL" ]; then
+  echo "⏭  已设置 TG_SKIP_INSTALL，跳过安装（应用包：$PWD/$APP）"
+  exit 0
+fi
+
+# 安装到 /Applications（不可写时回退 ~/Applications）
+INSTALL_DIR="${TG_INSTALL_DIR:-/Applications}"
+if [ ! -w "$INSTALL_DIR" ]; then
+  INSTALL_DIR="$HOME/Applications"
+fi
 mkdir -p "$INSTALL_DIR"
 rm -rf "$INSTALL_DIR/${APP_NAME}.app"
-if [ -d "$INSTALL_DIR/${BUNDLE_NAME}.app" ]; then
-  if pgrep -f "$INSTALL_DIR/${BUNDLE_NAME}.app/Contents/MacOS/${APP_NAME}" >/dev/null; then
-    echo "⚠️ 已安装的版本正在运行，请先从菜单栏退出后再安装"
-  fi
-  rm -rf "$INSTALL_DIR/${BUNDLE_NAME}.app"
+INSTALLED_APP="$INSTALL_DIR/${BUNDLE_NAME}.app"
+if [ -d "$INSTALLED_APP" ] &&
+   pgrep -f "$INSTALLED_APP/Contents/MacOS/${APP_NAME}" >/dev/null; then
+  echo "⚠️ 旧版本正在运行，已跳过安装（避免打断当前手势）"
+  echo "   请从菜单栏退出「四叶草手势」后，重新运行 ./build.sh"
+  echo "   本次构建产物：$PWD/$APP"
+  exit 0
 fi
-cp -R "$APP" "$INSTALL_DIR/"
-echo "📦 已安装到: $INSTALL_DIR/${BUNDLE_NAME}.app"
+rm -rf "$INSTALLED_APP"
+ditto "$APP" "$INSTALLED_APP"
+echo "📦 已安装到: $INSTALLED_APP"
