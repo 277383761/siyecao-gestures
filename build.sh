@@ -23,8 +23,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>TrackpadGestures</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.2.0</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>LSUIElement</key><true/>
   <key>LSMultipleInstancesProhibited</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -65,7 +65,7 @@ echo "== 编译单元测试 =="
 clang -fobjc-arc -O1 -mmacosx-version-min=13.0 -o build/recognizer_test \
   -ISources \
   Tests/recognizer_test.m "$BIN_SRC"/TGGestureRecognizer.m "$BIN_SRC"/TGRule.m \
-  "$BIN_SRC"/TGAppContext.m \
+  "$BIN_SRC"/TGAppContext.m "$BIN_SRC"/TGConfig.m \
   -framework Foundation -framework ApplicationServices
 
 echo "== 运行单元测试 =="

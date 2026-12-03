@@ -2,6 +2,7 @@
 // 四指下滑 → ⌘W；三指轻点 → 鼠标中键。规则全部来自可编辑的 config.json。
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <unistd.h>
 #import <fcntl.h>
 #import <sys/file.h>
@@ -132,6 +133,7 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
 @property (nonatomic, strong) NSMenuItem *toggleItem;
 @property (nonatomic, strong) NSMenuItem *loginItem;
 @property (nonatomic, strong) NSMenuItem *statusLine;
+@property (nonatomic, strong) NSMenuItem *icloudSyncItem;
 @property (nonatomic, strong) TGPanelController *panel;
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) NSMenuItem *dockItem;
@@ -157,6 +159,8 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
     self.config = [TGConfig loadOrCreateDefault];
     TGLog(@"配置文件: %@ (共 %lu 条规则, invertY=%d)",
           self.config.path, (unsigned long)self.config.rules.count, self.config.invertY);
+    self.config.syncToICloud = [self icloudSyncEnabled];
+    [self reconcileICloudOnStartup];   // 自动同步开启时：启动时对齐 iCloud 副本
     self.lastExternalApp = [self contextForRunningApplication:[NSWorkspace sharedWorkspace].frontmostApplication];
     [self buildRecognizer];
     [self setupStatusItem];
@@ -458,6 +462,30 @@ static void TGContactFrameCallback(MTDeviceRef device, MTTouch touches[], int nu
     openFolder.target = self;
     [menu addItem:openFolder];
 
+    NSMenuItem *exportItem = [[NSMenuItem alloc] initWithTitle:@"导出配置…" action:@selector(exportConfig:) keyEquivalent:@""];
+    exportItem.target = self;
+    [menu addItem:exportItem];
+
+    NSMenuItem *importItem = [[NSMenuItem alloc] initWithTitle:@"导入配置…" action:@selector(importConfig:) keyEquivalent:@""];
+    importItem.target = self;
+    [menu addItem:importItem];
+
+    NSMenu *icloudMenu = [[NSMenu alloc] initWithTitle:@"iCloud 同步"];
+    self.icloudSyncItem = [[NSMenuItem alloc] initWithTitle:@"自动同步（保存时上传）" action:@selector(toggleICloudSync:) keyEquivalent:@""];
+    self.icloudSyncItem.target = self;
+    self.icloudSyncItem.state = [self icloudSyncEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    [icloudMenu addItem:self.icloudSyncItem];
+    [icloudMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *icloudUp = [[NSMenuItem alloc] initWithTitle:@"上传当前配置到 iCloud" action:@selector(uploadConfigToICloud:) keyEquivalent:@""];
+    icloudUp.target = self;
+    [icloudMenu addItem:icloudUp];
+    NSMenuItem *icloudDown = [[NSMenuItem alloc] initWithTitle:@"从 iCloud 恢复配置…" action:@selector(downloadConfigFromICloud:) keyEquivalent:@""];
+    icloudDown.target = self;
+    [icloudMenu addItem:icloudDown];
+    NSMenuItem *icloudItem = [[NSMenuItem alloc] initWithTitle:@"iCloud 同步" action:nil keyEquivalent:@""];
+    icloudItem.submenu = icloudMenu;
+    [menu addItem:icloudItem];
+
     self.loginItem = [[NSMenuItem alloc] initWithTitle:@"开机自启动" action:@selector(toggleLoginItem:) keyEquivalent:@""];
     self.loginItem.target = self;
     self.loginItem.state = [self loginItemEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
@@ -636,6 +664,151 @@ static CGEventRef TGEventTapPassthrough(CGEventTapProxy proxy, CGEventType type,
 
 - (void)openLog:(id)sender {
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:LogPath()]];
+}
+
+#pragma mark - 配置导入导出 / iCloud 同步
+
+- (BOOL)icloudSyncEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"tgICloudSyncEnabled"];
+}
+
+- (void)showMessage:(NSString *)title text:(NSString *)text {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = title;
+    alert.informativeText = text;
+    [alert addButtonWithTitle:@"好"];
+    [alert runModal];
+}
+
+// 导出配置到用户选的位置
+- (void)exportConfig:(id)sender {
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.json"]];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    [df setDateFormat:@"yyyyMMdd-HHmm"];
+    panel.nameFieldStringValue = [NSString stringWithFormat:@"四叶草手势配置-%@.json", [df stringFromDate:[NSDate date]]];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    if ([self.config writeToPath:panel.URL.path]) {
+        TGLog(@"配置已导出: %@", panel.URL.path);
+        [self updateStatus:@"✅ 配置已导出"];
+    } else {
+        [self showMessage:@"导出失败" text:@"无法写入所选位置，请检查磁盘与权限。"];
+    }
+}
+
+// 从用户选的文件导入配置（替换当前全部规则）
+- (void)importConfig:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowedContentTypes = @[[UTType typeWithIdentifier:@"public.json"]];
+    panel.allowsMultipleSelection = NO;
+    panel.canChooseDirectories = NO;
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    [self importConfigFromPath:panel.URL.path askForConfirm:YES];
+}
+
+- (void)importConfigFromPath:(NSString *)path askForConfirm:(BOOL)confirm {
+    TGConfig *tmp = [[TGConfig alloc] init];
+    if (![tmp loadRulesFromPath:path] || tmp.rules.count == 0) {
+        [self showMessage:@"导入失败" text:@"这个文件不是有效的四叶草手势配置（JSON 解析失败或没有可用的手势规则）。"];
+        return;
+    }
+    if (confirm) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"确认导入？";
+        alert.informativeText = [NSString stringWithFormat:
+            @"将用导入的 %lu 条规则替换当前的 %lu 条（含生效范围、组合键、动作等）。建议先导出一份当前配置作备份。",
+            (unsigned long)tmp.rules.count, (unsigned long)self.config.rules.count];
+        [alert addButtonWithTitle:@"导入"];
+        [alert addButtonWithTitle:@"取消"];
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    }
+    self.config.invertY = tmp.invertY;
+    self.config.logDetections = tmp.logDetections;
+    self.config.rules = tmp.rules;
+    if (![self.config save]) {
+        [self showMessage:@"导入失败" text:@"写入配置文件失败，请检查磁盘与权限。"];
+        return;
+    }
+    [self buildRecognizer];
+    self.panel = nil;   // 下次打开面板时重建，列表显示新规则
+    TGLog(@"配置已导入: %@（%lu 条规则）", path, (unsigned long)self.config.rules.count);
+    [self updateStatus:@"✅ 配置已导入"];
+}
+
+// 开启后：每次保存配置同时上传 iCloud 副本；启动时对齐
+- (void)toggleICloudSync:(NSMenuItem *)sender {
+    BOOL enable = ![self icloudSyncEnabled];
+    if (enable) {
+        NSString *path = [TGConfig icloudConfigPath];
+        if (!path) {
+            [self showMessage:@"iCloud Drive 不可用"
+                         text:@"未检测到 iCloud Drive。请先在 系统设置→Apple ID→iCloud 中登录并开启 iCloud Drive，再重试。"];
+            return;
+        }
+    }
+    [[NSUserDefaults standardUserDefaults] setBool:enable forKey:@"tgICloudSyncEnabled"];
+    self.config.syncToICloud = enable;
+    sender.state = enable ? NSControlStateValueOn : NSControlStateValueOff;
+    if (enable) {
+        [self uploadConfigToICloud:nil];
+        TGLog(@"已开启 iCloud 自动同步");
+    } else {
+        TGLog(@"已关闭 iCloud 自动同步");
+    }
+}
+
+- (void)uploadConfigToICloud:(id)sender {
+    NSString *path = [TGConfig icloudConfigPath];
+    if (!path) {
+        [self showMessage:@"iCloud Drive 不可用"
+                     text:@"未检测到 iCloud Drive。请先在 系统设置→Apple ID→iCloud 中登录并开启 iCloud Drive。"];
+        return;
+    }
+    if (![self.config writeToPath:path]) {
+        [self showMessage:@"上传失败" text:@"无法写入 iCloud Drive，请检查 iCloud 空间与权限。"];
+        return;
+    }
+    TGLog(@"配置已上传到 iCloud: %@", path);
+    [self updateStatus:@"✅ 已上传到 iCloud"];
+}
+
+- (void)downloadConfigFromICloud:(id)sender {
+    NSString *path = [TGConfig icloudConfigPath];
+    if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+        [self showMessage:@"没有可恢复的 iCloud 副本"
+                     text:@"iCloud 中还没有四叶草手势的配置副本。先点「上传当前配置到 iCloud」。"];
+        return;
+    }
+    [self importConfigFromPath:path askForConfirm:YES];
+}
+
+// 启动时对齐 iCloud：内容不同且 iCloud 副本较新 → 采用 iCloud；本地较新 → 上传本地
+- (void)reconcileICloudOnStartup {
+    if (!self.config.syncToICloud) return;
+    NSString *icloud = [TGConfig icloudConfigPath];
+    if (!icloud || ![[NSFileManager defaultManager] fileExistsAtPath:icloud]) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSData *local = [NSData dataWithContentsOfFile:self.config.path];
+    NSData *remote = [NSData dataWithContentsOfFile:icloud];   // 可能触发 iCloud 下载
+    if (!remote) { TGLog(@"iCloud 副本读取失败（可能未下载），跳过对齐"); return; }
+    if (local && [local isEqualToData:remote]) return;
+
+    NSDate *localDate = [fm attributesOfItemAtPath:self.config.path error:nil].fileModificationDate;
+    NSDate *remoteDate = [fm attributesOfItemAtPath:icloud error:nil].fileModificationDate;
+    if ([remoteDate compare:localDate] == NSOrderedDescending) {
+        TGConfig *tmp = [[TGConfig alloc] init];
+        if ([tmp loadRulesFromPath:icloud] && tmp.rules.count > 0) {
+            self.config.invertY = tmp.invertY;
+            self.config.logDetections = tmp.logDetections;
+            self.config.rules = tmp.rules;
+            [self.config save];
+            TGLog(@"启动时从 iCloud 恢复了较新的配置（%lu 条规则）", (unsigned long)tmp.rules.count);
+        }
+    } else {
+        [self.config writeToPath:icloud];
+        TGLog(@"本地配置较新，已上传到 iCloud");
+    }
 }
 
 - (void)quit:(id)sender {

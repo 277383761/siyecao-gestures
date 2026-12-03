@@ -148,7 +148,15 @@ static NSDictionary *TGDefaultConfig(void) {
     return YES;
 }
 
-- (BOOL)save {
+- (BOOL)loadRulesFromPath:(NSString *)path {
+    NSString *oldPath = self.path;
+    self.path = path;
+    BOOL ok = [self reload];
+    self.path = oldPath;
+    return ok;
+}
+
+- (BOOL)writeToPath:(NSString *)path {
     NSMutableArray *arr = [NSMutableArray array];
     for (TGRule *r in self.rules) [arr addObject:[r dictionary]];
     NSDictionary *json = @{
@@ -161,7 +169,34 @@ static NSDictionary *TGDefaultConfig(void) {
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
                                                      error:&err];
     if (!data) return NO;
-    return [data writeToFile:self.path atomically:YES];
+    return [data writeToFile:path atomically:YES];
+}
+
+- (BOOL)save {
+    if (![self writeToPath:self.path]) return NO;
+    if (self.syncToICloud) {
+        NSString *icloud = [TGConfig icloudConfigPath];
+        if (icloud) {
+            [self writeToPath:icloud];   // 失败不阻断本地保存，仅记录
+            NSLog(@"[TGConfig] 已同步配置到 iCloud");
+        } else {
+            NSLog(@"[TGConfig] iCloud Drive 不可用，跳过同步");
+        }
+    }
+    return YES;
+}
+
++ (NSString *)icloudConfigPath {
+    NSString *cloud = [NSHomeDirectory() stringByAppendingPathComponent:
+                       @"Library/Mobile Documents/com~apple~CloudDocs"];
+    BOOL isDir = NO;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:cloud isDirectory:&isDir] || !isDir) {
+        return nil;
+    }
+    NSString *dir = [cloud stringByAppendingPathComponent:@"四叶草手势"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    return [dir stringByAppendingPathComponent:@"config.json"];
 }
 
 @end

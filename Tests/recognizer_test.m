@@ -2,6 +2,7 @@
 #import "TGGestureRecognizer.h"
 #import "TGRule.h"
 #import "TGAppContext.h"
+#import "TGConfig.h"
 
 static int gPass = 0, gFail = 0;
 
@@ -562,6 +563,94 @@ int main(void) {
             MTTouch dummy = {0};
             [r.rec processTouches:&dummy count:0 timestamp:r.ts];
             check(r.fired.count == 0, @"仅一帧接触 → 视为杂讯，不触发轻点");
+        }
+
+        // 39. 指定应用规则优先于全局（即使全局的 specificity 得分更高）
+        {
+            TGRule *global = Rule(@{ @"name": @"全局组合键轻点", @"type": @"tap", @"fingers": @4,
+                                     @"modifiers": @[@"cmd", @"alt", @"shift", @"ctrl"],
+                                     @"modifiersExact": @YES,
+                                     @"maxDuration": @0.35, @"maxMovement": @0.035,
+                                     @"action": KeyAction(@"t", @[@"cmd"]) });
+            TGRule *appTap = AppTap(@"Safari专属轻点", @"com.apple.Safari", @"t");
+            TGRunner *r = [[TGRunner alloc] initWithRules:@[global, appTap] app:safari modifiers:0];
+            [r tap:4 x:0.5 y:0.5];
+            check(r.fired.count == 1 && [r.fired[0] isEqualToString:@"Safari专属轻点"],
+                  [NSString stringWithFormat:@"Safari 内只触发指定应用规则，全局规则不参与（实际: %@）", firedText(r.fired)]);
+        }
+        // 40. 指定应用滑动规则优先于全局滑动
+        {
+            TGRule *globalSwipe = Rule(@{ @"name": @"全局下滑", @"type": @"swipe", @"fingers": @4, @"direction": @"down",
+                                           @"minDistance": @0.07, @"maxCross": @0.30, @"maxDuration": @1.2,
+                                           @"action": KeyAction(@"w", @[@"cmd"]) });
+            TGRule *appSwipe = Rule(@{ @"name": @"Safari专属下滑", @"type": @"swipe", @"fingers": @4, @"direction": @"down",
+                                       @"minDistance": @0.07, @"maxCross": @0.30, @"maxDuration": @1.2,
+                                       @"scope": @"include", @"apps": @[@"com.apple.Safari"],
+                                       @"action": KeyAction(@"t", @[@"cmd"]) });
+            TGRunner *r = [[TGRunner alloc] initWithRules:@[globalSwipe, appSwipe] app:safari modifiers:0];
+            [r swipe:4 x0:0.5 y0:0.80 x1:0.5 y1:0.60 frames:25 dt:0.011];
+            check(r.fired.count == 1 && [r.fired[0] isEqualToString:@"Safari专属下滑"],
+                  [NSString stringWithFormat:@"Safari 内四指下滑只触发指定应用规则（实际: %@）", firedText(r.fired)]);
+        }
+        // 41. 其他应用不受 Safari 规则影响，仍走全局
+        {
+            TGRule *appTap = AppTap(@"Safari专属轻点", @"com.apple.Safari", @"t");
+            TGRule *global = GlobalTap(@"全局轻点", @"t");
+            TGRunner *r = [[TGRunner alloc] initWithRules:@[appTap, global] app:chrome modifiers:0];
+            [r tap:4 x:0.5 y:0.5];
+            check(r.fired.count == 1 && [r.fired[0] isEqualToString:@"全局轻点"],
+                  [NSString stringWithFormat:@"Chrome 内无指定应用规则 → 走全局（实际: %@）", firedText(r.fired)]);
+        }
+        // 42. 排除规则层：Safari 规则不在 Chrome 生效时，排除规则的层级处理
+        {
+            TGRule *exclude = Rule(@{ @"name": @"除Safari外轻点", @"type": @"tap", @"fingers": @4,
+                                      @"maxDuration": @0.35, @"maxMovement": @0.035,
+                                      @"scope": @"exclude", @"apps": @[@"com.apple.Safari"],
+                                      @"action": KeyAction(@"t", @[@"cmd"]) });
+            TGRunner *r = [[TGRunner alloc] initWithRules:@[exclude] app:chrome modifiers:0];
+            [r tap:4 x:0.5 y:0.5];
+            check(r.fired.count == 1 && [r.fired[0] isEqualToString:@"除Safari外轻点"],
+                  @"Chrome 不在排除名单 → 排除规则生效");
+            TGRunner *r2 = [[TGRunner alloc] initWithRules:@[exclude] app:safari modifiers:0];
+            [r2 tap:4 x:0.5 y:0.5];
+            check(r2.fired.count == 0, @"Safari 在排除名单 → 不触发");
+        }
+        // 43. 指定应用规则存在时，排除规则也不参与（层级 include > exclude）
+        {
+            TGRule *include = AppTap(@"Chrome专属轻点", @"com.google.Chrome", @"t");
+            TGRule *exclude = Rule(@{ @"name": @"除Safari外轻点", @"type": @"tap", @"fingers": @4,
+                                      @"maxDuration": @0.35, @"maxMovement": @0.035,
+                                      @"scope": @"exclude", @"apps": @[@"com.apple.Safari"],
+                                      @"action": KeyAction(@"w", @[@"cmd"]) });
+            TGRunner *r = [[TGRunner alloc] initWithRules:@[include, exclude] app:chrome modifiers:0];
+            [r tap:4 x:0.5 y:0.5];
+            check(r.fired.count == 1 && [r.fired[0] isEqualToString:@"Chrome专属轻点"],
+                  [NSString stringWithFormat:@"Chrome 有指定应用规则 → 排除规则不参与（实际: %@）", firedText(r.fired)]);
+        }
+        // 44. 配置导出/导入往返：写入临时路径再读回一致
+        {
+            TGConfig *cfg = [[TGConfig alloc] init];
+            cfg.invertY = YES;
+            cfg.logDetections = NO;
+            cfg.rules = @[tapGlobal, swipeDown];
+            NSString *tmp = @"/tmp/tg_config_roundtrip.json";
+            [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+            BOOL wrote = [cfg writeToPath:tmp];
+            TGConfig *back = [[TGConfig alloc] init];
+            BOOL readBack = wrote && [back loadRulesFromPath:tmp];
+            check(readBack && back.rules.count == 2 &&
+                  back.rules[1].type == TGRuleTypeSwipe && back.invertY && !back.logDetections,
+                  @"配置写入任意路径再读回：规则与开关一致（导出/导入的基础）");
+        }
+        // 45. 旧配置默认值兼容：新读入无 taps/scope 字段的配置仍可用
+        {
+            TGConfig *cfg = [[TGConfig alloc] init];
+            NSString *tmp = @"/tmp/tg_config_legacy.json";
+            NSString *json = @"{\"invertY\":false,\"gestures\":[{\"name\":\"旧规则\",\"type\":\"tap\",\"fingers\":4,\"maxDuration\":0.35,\"action\":{\"kind\":\"mouse\",\"button\":\"middle\"}}]}";
+            [json writeToFile:tmp atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            BOOL ok = [cfg loadRulesFromPath:tmp];
+            check(ok && cfg.rules.count == 1 && cfg.rules[0].scope == TGRuleScopeGlobal && cfg.rules[0].taps == 1,
+                  @"旧格式配置读入：默认全局、单击");
         }
 
         printf("\n结果: %d 通过, %d 失败\n", gPass, gFail);

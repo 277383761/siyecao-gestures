@@ -184,6 +184,15 @@ typedef struct {
     return [r appliesToApp:app] && [r acceptsModifiers:flags];
 }
 
+// 生效范围分层：指定应用(include) > 排除应用(exclude) > 所有应用(global)。
+// 只在「最高的一层」里选规则——指定应用存在时，全局/排除规则完全不参与，
+// 避免同一手势在指定应用里又触发全局动作。
+static int TGScopeTier(TGRule *r) {
+    if (r.scope == TGRuleScopeInclude) return 0;
+    if (r.scope == TGRuleScopeExclude) return 1;
+    return 2;
+}
+
 - (nullable TGRule *)bestTapRuleTaps:(int)taps
                              fingers:(int)f
                                  app:(TGAppContext *)app
@@ -194,6 +203,7 @@ typedef struct {
                              movement:(double)mv {
     TGRule *best = nil;
     int bestScore = INT_MIN;
+    int bestTier = INT_MAX;
     for (TGRule *r in _rules) {
         if (!r.enabled || r.type != TGRuleTypeTap || r.taps != taps) continue;
         if (r.fingers != f) continue;
@@ -201,6 +211,9 @@ typedef struct {
         if (dur > r.maxDuration) continue;
         if (mv > r.maxMovement) continue;
         if (r.corner.length && ![self corner:r.corner containsX:x y:y size:r.cornerSize]) continue;
+        int tier = TGScopeTier(r);
+        if (tier < bestTier) { bestTier = tier; best = nil; bestScore = INT_MIN; }
+        if (tier > bestTier) continue;
         int score = [r specificity];
         if (score > bestScore) { bestScore = score; best = r; }
     }
@@ -219,6 +232,7 @@ typedef struct {
 
     TGRule *best = nil;
     int bestScore = INT_MIN;
+    int bestTier = INT_MAX;
     for (TGRule *r in _rules) {
         if (!r.enabled) continue;
         if (r.type != TGRuleTypeSwipe && r.type != TGRuleTypeEdgeSwipe) continue;
@@ -243,6 +257,9 @@ typedef struct {
         else if ([r.direction isEqualToString:@"right"]) hit = (along >= r.minDistance);
         if (!hit) continue;
 
+        int tier = TGScopeTier(r);
+        if (tier < bestTier) { bestTier = tier; best = nil; bestScore = INT_MIN; }
+        if (tier > bestTier) continue;
         int score = [r specificity];
         if (score > bestScore) { bestScore = score; best = r; }
     }
@@ -259,12 +276,16 @@ typedef struct {
     double mv = [self perFingerMovement];
     TGRule *best = nil;
     int bestScore = INT_MIN;
+    int bestTier = INT_MAX;
     for (TGRule *r in _rules) {
         if (!r.enabled || r.type != TGRuleTypeHold) continue;
         if (r.fingers != _peakCount || n != r.fingers) continue;
         if (held < r.holdDuration) continue;
         if (mv > r.maxMovement) continue;
         if (![self rule:r passesApp:app modifiers:flags]) continue;
+        int tier = TGScopeTier(r);
+        if (tier < bestTier) { bestTier = tier; best = nil; bestScore = INT_MIN; }
+        if (tier > bestTier) continue;
         int score = [r specificity];
         if (score > bestScore) { bestScore = score; best = r; }
     }
